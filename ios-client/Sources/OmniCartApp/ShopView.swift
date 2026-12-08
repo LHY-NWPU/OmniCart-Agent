@@ -3,91 +3,116 @@ import SwiftUI
 import OmniCartCore
 #endif
 
-struct CatalogView: View {
-    @Environment(AppState.self) private var state
-    @State private var query = ""
-    @State private var category = "全部"
-    @State private var products: [Product] = []
-    @State private var total = 0
-    @State private var page = 0
-    @State private var loading = false
-    @State private var failure: String?
-    @State private var loadID = UUID()
-    private let categories = ["全部", "数码电子", "美妆护肤", "服饰运动", "食品饮料", "家居用品", "母婴用品", "运动户外", "个护清洁"]
-
-    private struct CatalogQuery: Equatable {
+@MainActor @Observable
+final class CatalogState {
+    struct Query: Equatable {
         let server: URL
         let keyword: String
         let category: String
     }
 
+    enum Load { case initial, refresh, nextPage }
+
+    var keyword = ""
+    var category = "全部"
+    private(set) var products: [Product] = []
+    private(set) var total = 0
+    private(set) var loading = false
+    private(set) var failure: String?
+    private(set) var currentQuery: Query?
+    private var loadedPages = 0
+    private var loadID = UUID()
+
+    func query(for server: URL) -> Query {
+        Query(server: server, keyword: keyword.trimmingCharacters(in: .whitespacesAndNewlines), category: category)
+    }
+
+    func load(_ query: Query, using api: OmniCartAPI, mode: Load) async {
+        if currentQuery != query {
+            guard mode != .nextPage else { return }
+            currentQuery = query
+            products = []
+            total = 0
+            loadedPages = 0
+        } else if mode == .initial ? loadedPages > 0 : loading {
+            return
+        }
+        guard mode != .nextPage || products.count < total else { return }
+
+        let id = UUID()
+        loadID = id
+        loading = true
+        failure = nil
+        defer { if loadID == id { loading = false } }
+        do {
+            if mode == .initial && !query.keyword.isEmpty { try await Task.sleep(for: .milliseconds(250)) }
+            let next = mode == .nextPage ? loadedPages + 1 : 1
+            var parameters = [
+                URLQueryItem(name: "page", value: String(next)),
+                URLQueryItem(name: "page_size", value: "24")
+            ]
+            if !query.keyword.isEmpty { parameters.append(.init(name: "keyword", value: query.keyword)) }
+            if query.category != "全部" { parameters.append(.init(name: "category", value: query.category)) }
+            let response: CatalogPage = try await api.request(["api", "products"], query: parameters)
+            guard loadID == id, !Task.isCancelled else { return }
+            if mode == .nextPage { products += response.items }
+            else { products = response.items }
+            total = response.total
+            loadedPages = next
+        } catch {
+            if loadID == id, !Task.isCancelled { failure = error.localizedDescription }
+        }
+    }
+}
+
+struct CatalogView: View {
+    @Environment(AppState.self) private var state
+    @Bindable var catalog: CatalogState
+    private let categories = ["全部", "数码电子", "美妆护肤", "服饰运动", "食品饮料", "家居用品", "母婴用品", "运动户外", "个护清洁"]
+
     var body: some View {
+        let api = state.api
+        let query = catalog.query(for: api.baseURL)
         NavigationStack {
             ScrollView {
-                Picker("商品分类", selection: $category) {
+                Picker("商品分类", selection: $catalog.category) {
                     ForEach(categories, id: \.self) { Text($0) }
                 }
                 .padding(.vertical, 8)
-                if products.isEmpty {
-                    if let failure { ScreenError(text: failure) { Task { await load(reset: true) } } }
-                    else if loading { ProgressView().padding(40) }
-                    else { ContentUnavailableView("没有找到商品", systemImage: "magnifyingglass") }
+                if query != catalog.currentQuery || (catalog.products.isEmpty && catalog.loading) {
+                    ProgressView().padding(40)
+                } else if catalog.products.isEmpty {
+                    if let failure = catalog.failure {
+                        ScreenError(text: failure) { Task { await catalog.load(query, using: api, mode: .refresh) } }
+                    } else { ContentUnavailableView("没有找到商品", systemImage: "magnifyingglass") }
                 } else {
-                    Text("\(total) 件商品")
+                    Text("\(catalog.total) 件商品")
                         .font(.footnote).foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                     LazyVGrid(columns: [GridItem(.adaptive(minimum: 153), spacing: 12)], spacing: 12) {
-                        ForEach(products) { product in
+                        ForEach(catalog.products) { product in
                             NavigationLink(value: product.id) { ProductTile(product: product) }
                                 .buttonStyle(.plain)
                         }
                     }
-                    if let failure { Text(failure).font(.footnote).foregroundStyle(.secondary).padding() }
-                    if products.count < total {
-                        Button(loading ? "正在加载" : "查看更多") { Task { await load(reset: false) } }
+                    if let failure = catalog.failure { Text(failure).font(.footnote).foregroundStyle(.secondary).padding() }
+                    if catalog.products.count < catalog.total {
+                        Button(catalog.loading ? "正在加载" : "查看更多") {
+                            Task { await catalog.load(query, using: api, mode: .nextPage) }
+                        }
                             .buttonStyle(.bordered)
-                            .disabled(loading)
+                            .disabled(catalog.loading)
                             .padding()
                     }
                 }
             }
             .padding(.horizontal)
+            .frame(maxWidth: .infinity)
             .background { Theme.pageGradient }
             .navigationTitle("商品")
             .navigationDestination(for: String.self) { ProductDetailView(productID: $0) }
-            .searchable(text: $query, prompt: "搜索商品、品牌或品类")
-            .refreshable { await load(reset: true) }
-            .task(id: CatalogQuery(server: state.baseURL, keyword: query, category: category)) {
-                await load(reset: true, debounce: !query.isEmpty)
-            }
-        }
-    }
-
-    private func load(reset: Bool, debounce: Bool = false) async {
-        guard reset || !loading else { return }
-        let id = UUID()
-        loadID = id
-        loading = true
-        failure = nil
-        if reset { products = []; page = 0; total = 0 }
-        defer { if loadID == id { loading = false } }
-        do {
-            if debounce { try await Task.sleep(for: .milliseconds(250)) }
-            let next = page + 1
-            let keyword = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            var parameters = [
-                URLQueryItem(name: "page", value: String(next)),
-                URLQueryItem(name: "page_size", value: "24")
-            ]
-            if !keyword.isEmpty { parameters.append(.init(name: "keyword", value: keyword)) }
-            if category != "全部" { parameters.append(.init(name: "category", value: category)) }
-            let response: CatalogPage = try await state.api.request(["api", "products"], query: parameters)
-            guard loadID == id, !Task.isCancelled else { return }
-            products += response.items
-            total = response.total
-            page = next
-        } catch {
-            if loadID == id, !Task.isCancelled { failure = error.localizedDescription }
+            .searchable(text: $catalog.keyword, prompt: "搜索商品、品牌或品类")
+            .refreshable { await catalog.load(query, using: api, mode: .refresh) }
         }
     }
 }

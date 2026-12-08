@@ -24,12 +24,16 @@ struct OmniCartApp: App {
 private struct RootView: View {
     @Environment(AppState.self) private var state
     @State private var cartCount = 0
+    @State private var catalog = CatalogState()
+    @State private var hasOpenedCatalog = false
 
     var body: some View {
         @Bindable var state = state
+        let catalogAPI = state.api
+        let catalogQuery = hasOpenedCatalog ? catalog.query(for: catalogAPI.baseURL) : nil
         TabView(selection: $state.tab) {
             ChatView().tabItem { Label("欧米对话", systemImage: "bubble.left") }.tag(AppState.Tab.chat)
-            CatalogView().tabItem { Label("商品", systemImage: "storefront") }.tag(AppState.Tab.shop)
+            CatalogView(catalog: catalog).tabItem { Label("商品", systemImage: "storefront") }.tag(AppState.Tab.shop)
             NavigationStack { ReportsView() }
                 .tabItem { Label("选购报告", systemImage: "doc.text") }.tag(AppState.Tab.reports)
             CartView().tabItem { Label("购物车", systemImage: "cart") }
@@ -37,6 +41,12 @@ private struct RootView: View {
             AccountView().tabItem { Label("我的", systemImage: "person.crop.circle") }.tag(AppState.Tab.account)
         }
         .task { await state.restore() }
+        .onChange(of: state.tab, initial: true) { _, tab in
+            if tab == .shop { hasOpenedCatalog = true }
+        }
+        .task(id: catalogQuery) {
+            if let catalogQuery { await catalog.load(catalogQuery, using: catalogAPI, mode: .initial) }
+        }
         .task(id: "\(state.user?.userId ?? ""):\(state.baseURL):\(state.cartRevision)") {
             guard let userID = state.user?.userId else {
                 cartCount = 0
